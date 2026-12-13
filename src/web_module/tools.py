@@ -1,8 +1,8 @@
 """Web tools — GET/HEAD over http(s) with the boundary in front of every socket.
 
-Two tools (`web_fetch`, `web_head`) and one job: make it impossible for a model
+Three tools (`web_fetch`, `web_head`, `web_search`) and one job: make it impossible for a model
 to turn a URL into a probe of the host's own network. The whole module therefore
-funnels every request through `_validate_url()`, which answers three questions
+funnels every request through `validate_url()`, which answers three questions
 before a socket exists:
 
 1. **Is the scheme one we speak?** Only `http` and `https`. `file://`, `ftp://`,
@@ -28,7 +28,7 @@ Everything below is stdlib (`urllib`, `http.client`, `socket`, `ipaddress`) and
 the module never imports `vade_sdk` — see `server.py` for the adapter.
 
 Limits are deliberate and small: `DEFAULT_MAX_BYTES` 32 KiB, a 48 KiB budget for
-the whole result (`MAX_RESULT_BYTES`, which is also the hard body ceiling), 10 s
+the whole result (`MAX_RESULT_BYTES`; search provider JSON separately capped at 512 KiB), 10 s
 per hop, 30 s per call. A tool that can be asked for an unbounded download is a
 tool that can be asked to exhaust the process — and one whose answer would not
 fit a transport frame anyway.
@@ -67,6 +67,7 @@ __all__ = [
     "validate_url",
     "web_fetch",
     "web_head",
+    "web_search",
     "all_tools",
 ]
 
@@ -99,8 +100,8 @@ TOTAL_TIMEOUT_SECONDS = 30.0
 #: 8 KiB, and the limit keeps error messages bounded.
 MAX_URL_LENGTH = 8_192
 
-#: Sent on every request. No cookie jar, no auth handler, no netrc: this module
-#: never carries a credential it was not handed, and it is not handed any.
+#: Sent on every request. No cookie jar, no auth handler, no netrc: fetch/head never carry credentials.
+#: Search attaches a token only to the fixed Brave HTTPS endpoint.
 USER_AGENT = "vade-web/1.0"
 
 #: The only two schemes. Everything else is `PERMISSION_DENIED`.
@@ -387,7 +388,8 @@ def validate_url(url: Any) -> _Target:
     """
     scheme, host, port, path, query = _parse_url(url)
     addresses = _resolve(host, port)
-    netloc = host if port == _default_port(scheme) else f"{host}:{port}"
+    authority = f"[{host}]" if ":" in host else host
+    netloc = authority if port == _default_port(scheme) else f"{authority}:{port}"
     normalized = urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
     return _Target(
         url=normalized,
@@ -543,7 +545,7 @@ def _retryable(reason: Any) -> bool:
     return isinstance(reason, OSError) and reason.errno in _RETRYABLE_ERRNOS
 
 
-def _open_response(target: _Target, *, method: str, timeout: float) -> Any:
+def _open_response(target: _Target, *, method: str, timeout: float, brave_token: str | None = None) -> Any:
     """One request, no redirect handling. The returned object must be closed.
 
     The addresses validated for this host are tried in turn, sharing the hop's
@@ -553,6 +555,13 @@ def _open_response(target: _Target, *, method: str, timeout: float) -> Any:
     tried here has already passed the policy, so the fallback cannot widen it.
     """
     request = urllib.request.Request(target.url, headers=dict(_REQUEST_HEADERS), method=method)
+    if brave_token is not None:
+        # Never attach a provider credential to a caller-selected destination.
+        parts = urllib.parse.urlsplit(target.url)
+        if (method != "GET" or parts.scheme != "https" or parts.netloc != "api.search.brave.com"
+                or parts.path != "/res/v1/web/search"):
+            raise ToolFailure("PERMISSION_DENIED", "invalid search provider endpoint")
+        request.add_unredirected_header("X-Subscription-Token", brave_token)
     remaining = list(target.addresses)
     budget = timeout
     last_reason: Any = None
@@ -573,8 +582,8 @@ def _open_response(target: _Target, *, method: str, timeout: float) -> Any:
             last_reason = exc
         except http.client.HTTPException as exc:
             raise ToolFailure("UNAVAILABLE", f"invalid HTTP response ({type(exc).__name__})") from None
-        except ValueError as exc:
-            raise ToolFailure("INVALID_ARGUMENT", f"url cannot be requested: {exc}") from None
+        except ValueError:
+            raise ToolFailure("INVALID_ARGUMENT", "url cannot be requested") from None
         finally:
             budget -= time.monotonic() - started
 
@@ -841,6 +850,19 @@ def web_head(url: str) -> dict[str, Any]:
     }
 
 
+@tool(
+    "web_search",
+    "用管理员配置的搜索服务检索公开网页；仅返回标题、已检查的链接和摘要，不访问结果页面",
+    risk="medium",
+    timeout_ms=20_000,
+    idempotent=True,
+)
+def web_search(query: str, count: int = 10) -> dict[str, Any]:
+    from .search import search
+
+    return search(query, count)
+
+
 def all_tools() -> tuple[Callable[..., Any], ...]:
     """Every decorated tool, in declaration order (manifest order is stable)."""
-    return (web_fetch, web_head)
+    return (web_fetch, web_head, web_search)
