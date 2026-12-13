@@ -1,6 +1,6 @@
 # web module
 
-两个工具：`web_fetch`（GET 正文）与 `web_head`（HEAD 元数据）。模块的价值不在
+三个工具：`web_fetch`（GET 正文）与 `web_head`（HEAD 元数据），以及可选的 `web_search`。模块的价值不在
 "能发 HTTP 请求"，而在**这条请求永远打不到本机/内网**：协议白名单、每次解析后的
 地址校验、每次重定向后的重新校验、以及把套接字钉死在已校验的字面 IP 上。
 
@@ -13,6 +13,18 @@
 |---|---|---|---|---|
 | `web_fetch` | `web_fetch(url: str, max_bytes: int = 32768)` | `{status, content_type, text, bytes, truncated, final_url}` | **medium** | true |
 | `web_head` | `web_head(url: str)` | `{status, content_type, content_length}` | low | true |
+| `web_search` | `web_search(query: str, count: int = 10)` | `{results:[{title, url, snippet}], truncated}` | **medium** | true |
+
+**搜索默认关闭**（`WEB_SEARCH_BACKEND=none`）：未配置时返回 `UNSUPPORTED`，不进行 DNS 或网络请求。
+启用前请确认部署方允许把查询交给相应提供商：
+
+- `searxng`：设置 `SEARXNG_URL` 为已开启 [JSON 响应](https://docs.searxng.org/dev/search_api.html) 的公开 HTTPS 实例根地址，不含查询参数。
+- `brave`：通过服务环境注入 `BRAVE_SEARCH_API_KEY`，只向 [Brave Search 官方固定端点](https://api-dashboard.search.brave.com/documentation/services/web-search) 发专用请求头，不接受调用方传入 token 或目标地址。
+
+查询为 1–512 个可打印字符，返回 1–20 条以内的结果；上游 JSON 最大 512 KiB，超限返回
+`PAYLOAD_TOO_LARGE`。搜索不跟随重定向，候选最多检查 40 条，逐条应用地址策略（解析 DNS，但不访问结果页）；
+不安全或格式不合法的链接跳过。标题最多 300 字、摘要最多 1000 字，整体 JSON 受 48 KiB 上限约束。
+数量或篇幅受限时 `truncated=true`。搜索词可能包含用户文本，因此风险按 medium 声明。
 
 **名字为什么是下划线**：SDK 的 `ToolSpec` 只接受 `^[a-z][a-z0-9_]{0,63}$`，`.` 不合法，
 所以讨论里可以叫 `web.fetch`，代码与 manifest 一律用 `web_fetch`；module_id 是
@@ -145,7 +157,7 @@ if status in REDIRECT_STATUSES and location:
 
 `web_head` 不做内容类型限制：HEAD 只描述，`image/png` 也是合法答案。
 
-### 7. 不携带任何身份
+### 7. fetch/head 不携带任何身份
 
 - 不发 cookie（没有 cookie jar）、不带 `Authorization`、不读 `.netrc`、不读环境代理；
 - URL 里带 `user:pass@` 直接 `INVALID_ARGUMENT`（本模块没有可发的凭证，带着它一定是错的）；
@@ -213,10 +225,12 @@ modules/web/
 ## 运行
 
 ```bash
-pip install -e sdk/python          # 或 pip install "vade-sdk==0.1.*"
-pip install -e modules/web
+# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
+# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
+# Python 绑定和本机原生库；只用独立模式可省略 [core]。
+python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
 
-pytest modules/web/tests -q        # 126 passed（无 core；无 SDK 时 server 测试 skip）
+pytest tests -q        # 126 passed（无 core；无 SDK 时 server 测试 skip）
 python -m web_module --check       # exit 0，并把 manifest 打到 stdout
 
 python -m web_module --standalone web_fetch --args '{"url":"https://example.com/","max_bytes":200}'

@@ -295,7 +295,7 @@ def test_documented_limits():
 
 def test_every_tool_is_decorated_and_unique():
     names = [fn.tool_meta["name"] for fn in tools.all_tools()]
-    assert names == ["web_fetch", "web_head"]
+    assert names == ["web_fetch", "web_head", "web_search"]
     assert len(names) == len(set(names))
     for fn in tools.all_tools():
         assert fn.__name__ == fn.tool_meta["name"]
