@@ -7,6 +7,9 @@
 只用 stdlib：`urllib.request` + `http.client` + `socket` + `ipaddress`。没有
 `requests`、没有 `httpx`、没有全局 opener 状态。
 
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
+
 ## 工具
 
 | 工具 | 签名 | 结果 | risk | idempotent |
@@ -183,7 +186,7 @@ allowed"），那是输入而不是拓扑。
 ## 布局
 
 ```
-modules/web/
+vade-module-web/
 ├── manifest.json            generated — never hand-edited
 ├── pyproject.toml
 ├── src/web_module/
@@ -192,7 +195,7 @@ modules/web/
 ├── tests/test_tools.py      runs without vade-sdk installed (local http.server)
 ├── tests/test_server.py     skipped when vade-sdk is missing
 ├── .github/workflows/ci.yml pytest only, no network egress needed
-├── Dockerfile               build from the REPO ROOT (needs sdk/python)
+├── Dockerfile               build from this module repository
 └── data/                    module key lives here (gitignored, volume it)
 ```
 
@@ -225,12 +228,13 @@ modules/web/
 ## 运行
 
 ```bash
-# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
-# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
-# Python 绑定和本机原生库；只用独立模式可省略 [core]。
-python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest tests -q        # 126 passed（无 core；无 SDK 时 server 测试 skip）
+python -m pytest tests -q -rs
 python -m web_module --check       # exit 0，并把 manifest 打到 stdout
 
 python -m web_module --standalone web_fetch --args '{"url":"https://example.com/","max_bytes":200}'
@@ -248,11 +252,14 @@ PYTHONPATH=src python -m web_module --print-manifest > manifest.json
 PYTHONPATH=src python -m web_module --print-manifest | diff - manifest.json   # 空
 ```
 
-连 core（需要 core 白名单里有这个模块的 key，且 core 的 Noise 公钥已知）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
-  python -m web_module --core wss://127.0.0.1:8443
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
+  python -m web_module --core "${VADE_CORE_URL:?}"
 ```
 
 `concurrency="pooled"`：无状态、只读，多个实例可分担负载。
@@ -274,14 +281,41 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 
 ## 容器
 
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
 ```bash
-docker build -f modules/web/Dockerfile -t vade/web:dev .
-docker run --rm -v /tmp/agent:/data vade/web:dev \
-  --standalone web_head --args '{"url":"https://example.com/"}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-web:local .
+docker run --rm --network=none vade-web:local --check
 ```
 
-镜像里 uid 10001，`/data` 之外没有可写层；容器需要出网（这是模块的用途），
-所以不要把内网网段路由给它——SSRF 防护是应用层的第二道门，不是唯一一道。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `web_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-web:pair .
+docker run --rm --network=none vade-web:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`--check` 不出网。使用网络工具时单独配置出站策略，禁止路由到内网和元数据服务；
+应用层的地址检查不是网络隔离。`web_search` 未配置后端时不发请求。
 
 ## 三条不变量
 
