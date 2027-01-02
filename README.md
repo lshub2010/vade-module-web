@@ -1,11 +1,20 @@
 # web module
 
-两个工具：`web_fetch`（GET 正文）与 `web_head`（HEAD 元数据）。模块的价值不在
+[主项目](https://github.com/lshub2010/Vade) · [配对与部署](https://github.com/lshub2010/Vade/blob/dev_gingshan/docs/DEPLOYMENT.zh-CN.md) · [下载与校验](https://github.com/lshub2010/Vade/releases)
+
+本分支面向 **Vade 0.10.0**。安装同次构建的 `vade-sdk==0.10.0` 和
+`web-module==1.0.0+sdk0100`，再运行 `python -m web_module --check` 核对清单。
+清单中的模块功能版本仍为 `1.0.0`。连接 Core 还需要匹配的协议库和 SDK 的 `core` 可选依赖。
+
+三个工具：`web_fetch`（GET 正文）与 `web_head`（HEAD 元数据），以及可选的 `web_search`。模块的价值不在
 "能发 HTTP 请求"，而在**这条请求永远打不到本机/内网**：协议白名单、每次解析后的
 地址校验、每次重定向后的重新校验、以及把套接字钉死在已校验的字面 IP 上。
 
 只用 stdlib：`urllib.request` + `http.client` + `socket` + `ipaddress`。没有
 `requests`、没有 `httpx`、没有全局 opener 状态。
+
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
 
 ## 工具
 
@@ -13,6 +22,18 @@
 |---|---|---|---|---|
 | `web_fetch` | `web_fetch(url: str, max_bytes: int = 32768)` | `{status, content_type, text, bytes, truncated, final_url}` | **medium** | true |
 | `web_head` | `web_head(url: str)` | `{status, content_type, content_length}` | low | true |
+| `web_search` | `web_search(query: str, count: int = 10)` | `{results:[{title, url, snippet}], truncated}` | **medium** | true |
+
+**搜索默认关闭**（`WEB_SEARCH_BACKEND=none`）：未配置时返回 `UNSUPPORTED`，不进行 DNS 或网络请求。
+启用前请确认部署方允许把查询交给相应提供商：
+
+- `searxng`：设置 `SEARXNG_URL` 为已开启 [JSON 响应](https://docs.searxng.org/dev/search_api.html) 的公开 HTTPS 实例根地址，不含查询参数。
+- `brave`：通过服务环境注入 `BRAVE_SEARCH_API_KEY`，只向 [Brave Search 官方固定端点](https://api-dashboard.search.brave.com/documentation/services/web-search) 发专用请求头，不接受调用方传入 token 或目标地址。
+
+查询为 1–512 个可打印字符，返回 1–20 条以内的结果；上游 JSON 最大 512 KiB，超限返回
+`PAYLOAD_TOO_LARGE`。搜索不跟随重定向，候选最多检查 40 条，逐条应用地址策略（解析 DNS，但不访问结果页）；
+不安全或格式不合法的链接跳过。标题最多 300 字、摘要最多 1000 字，整体 JSON 受 48 KiB 上限约束。
+数量或篇幅受限时 `truncated=true`。搜索词可能包含用户文本，因此风险按 medium 声明。
 
 **名字为什么是下划线**：SDK 的 `ToolSpec` 只接受 `^[a-z][a-z0-9_]{0,63}$`，`.` 不合法，
 所以讨论里可以叫 `web.fetch`，代码与 manifest 一律用 `web_fetch`；module_id 是
@@ -145,7 +166,7 @@ if status in REDIRECT_STATUSES and location:
 
 `web_head` 不做内容类型限制：HEAD 只描述，`image/png` 也是合法答案。
 
-### 7. 不携带任何身份
+### 7. fetch/head 不携带任何身份
 
 - 不发 cookie（没有 cookie jar）、不带 `Authorization`、不读 `.netrc`、不读环境代理；
 - URL 里带 `user:pass@` 直接 `INVALID_ARGUMENT`（本模块没有可发的凭证，带着它一定是错的）；
@@ -171,7 +192,7 @@ allowed"），那是输入而不是拓扑。
 ## 布局
 
 ```
-modules/web/
+vade-module-web/
 ├── manifest.json            generated — never hand-edited
 ├── pyproject.toml
 ├── src/web_module/
@@ -180,7 +201,7 @@ modules/web/
 ├── tests/test_tools.py      runs without vade-sdk installed (local http.server)
 ├── tests/test_server.py     skipped when vade-sdk is missing
 ├── .github/workflows/ci.yml pytest only, no network egress needed
-├── Dockerfile               build from the REPO ROOT (needs sdk/python)
+├── Dockerfile               build from this module repository
 └── data/                    module key lives here (gitignored, volume it)
 ```
 
@@ -213,10 +234,13 @@ modules/web/
 ## 运行
 
 ```bash
-pip install -e sdk/python          # 或 pip install "vade-sdk==0.1.*"
-pip install -e modules/web
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest modules/web/tests -q        # 126 passed（无 core；无 SDK 时 server 测试 skip）
+python -m pytest tests -q -rs
 python -m web_module --check       # exit 0，并把 manifest 打到 stdout
 
 python -m web_module --standalone web_fetch --args '{"url":"https://example.com/","max_bytes":200}'
@@ -234,11 +258,14 @@ PYTHONPATH=src python -m web_module --print-manifest > manifest.json
 PYTHONPATH=src python -m web_module --print-manifest | diff - manifest.json   # 空
 ```
 
-连 core（需要 core 白名单里有这个模块的 key，且 core 的 Noise 公钥已知）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
-  python -m web_module --core wss://127.0.0.1:8443
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
+  python -m web_module --core "${VADE_CORE_URL:?}"
 ```
 
 `concurrency="pooled"`：无状态、只读，多个实例可分担负载。
@@ -260,14 +287,41 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 
 ## 容器
 
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
 ```bash
-docker build -f modules/web/Dockerfile -t vade/web:dev .
-docker run --rm -v /tmp/agent:/data vade/web:dev \
-  --standalone web_head --args '{"url":"https://example.com/"}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-web:local .
+docker run --rm --network=none vade-web:local --check
 ```
 
-镜像里 uid 10001，`/data` 之外没有可写层；容器需要出网（这是模块的用途），
-所以不要把内网网段路由给它——SSRF 防护是应用层的第二道门，不是唯一一道。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `web_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-web:pair .
+docker run --rm --network=none vade-web:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`--check` 不出网。使用网络工具时单独配置出站策略，禁止路由到内网和元数据服务；
+应用层的地址检查不是网络隔离。`web_search` 未配置后端时不发请求。
 
 ## 三条不变量
 

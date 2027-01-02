@@ -86,14 +86,14 @@ def test_risk_levels_are_declared_per_tool(app):
     assert app.tool("web_fetch").idempotent is True
     assert app.tool("web_head").risk == "low"
     assert app.tool("web_head").idempotent is True
-    assert [name for name in app.tool_names if app.tool(name).risk == "medium"] == ["web_fetch"]
+    assert [name for name in app.tool_names if app.tool(name).risk == "medium"] == ["web_fetch", "web_search"]
 
 
 def test_module_is_pooled_and_declares_tools_only(app):
     manifest = app.manifest()
     assert manifest["concurrency"] == "pooled"
     assert manifest["capabilities"].keys() == {"tools"}
-    assert [tool["name"] for tool in manifest["capabilities"]["tools"]] == ["web_fetch", "web_head"]
+    assert [tool["name"] for tool in manifest["capabilities"]["tools"]] == ["web_fetch", "web_head", "web_search"]
 
 
 async def test_ssrf_denial_keeps_its_code_through_the_adapter(app):
@@ -173,3 +173,17 @@ def test_print_manifest_is_byte_identical_to_the_committed_file():
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == (MODULE_ROOT / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_search_cli_defaults_to_disabled(app):
+    spec = app.tool("web_search")
+    assert spec.risk == "medium" and spec.idempotent and spec.timeout_ms == 20_000
+    assert spec.input_schema["properties"]["count"]["default"] == 10
+    env = _cli_env()
+    env.pop("WEB_SEARCH_BACKEND", None)
+    run = subprocess.run(
+        [sys.executable, "-m", "web_module", "--standalone", "web_search", "--args", '{"query":"notes"}'],
+        cwd=MODULE_ROOT, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert run.returncode != 0
+    assert json.loads(run.stdout)["error"]["code"] == "UNSUPPORTED"
